@@ -43,7 +43,8 @@ export const uploadManifestSchema = z.object({
     .min(1)
     .max(2_000),
   options: z.object({
-    expiresInHours: z.number().int().min(1).max(24 * 365).nullable().default(168),
+    expiresInHours: z.number().int().min(1).max(config.VEYRA_MAX_LINK_HOURS)
+      .default(Math.min(168, config.VEYRA_MAX_LINK_HOURS)),
     maxDownloads: z.number().int().min(1).max(1_000_000).nullable().default(null),
     password: z.string().min(8).max(256).optional(),
     title: z.string().max(100).optional(),
@@ -290,10 +291,7 @@ export class UploadService {
       token_encrypted: encryptValue(publicToken, config.secret),
       owner_id: user.id,
       created_at: now,
-      expires_at:
-        manifest.options.expiresInHours === null
-          ? null
-          : now + manifest.options.expiresInHours * 60 * 60 * 1_000,
+      expires_at: now + manifest.options.expiresInHours * 3_600_000,
       max_downloads: manifest.options.maxDownloads,
       download_count: 0,
       password_hash: password?.hash ?? null,

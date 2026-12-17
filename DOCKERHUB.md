@@ -18,7 +18,9 @@ non-root container.
 - Optional SMTP delivery and controlled branding
 - Streamed ZIP downloads, safe previews, direct links, and QR codes
 
-## Quick start
+**Upgrading to 1.3.0?** Follow the [security upgrade and recovery guide](https://github.com/Liionboy/veyra/blob/v1.3.0/docs/SECURITY-UPGRADE.md) before starting the new image. Back up your data and preserve existing secrets. Expect a one-time sign-out and mandatory administrator TOTP.
+
+## Quick start for new installations
 
 Requirements: Docker Engine, Docker Compose v2, and OpenSSL.
 
@@ -91,10 +93,10 @@ delete all Veyra data.
 This deployment is deliberately single-node: do not run multiple active
 replicas against the same SQLite database.
 
-Version `1.2.1`:
+Version `1.3.0`:
 
 ```yaml
-image: adrianbrisca/veyra:1.2.1
+image: adrianbrisca/veyra:1.3.0
 ```
 
 Use a versioned tag for predictable deployments. `latest` follows the newest

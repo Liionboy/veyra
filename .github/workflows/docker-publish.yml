@@ -8,7 +8,7 @@ on:
       release_tag:
         description: Existing stable release tag to publish
         required: true
-        default: v1.2.1
+        default: v1.3.0
         type: string
 
 permissions:
@@ -117,6 +117,8 @@ jobs:
 
       - name: Run release checks
         run: npm run check
+      - name: Verify offline backup and restore
+        run: python3 scripts/test_backup.py
 
       - name: Audit production and development dependencies
         run: npm audit --audit-level=high

@@ -5,6 +5,25 @@ All notable changes to Veyra are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-17
+
+### Upgrade notes
+
+- Read the [security upgrade and recovery guide](docs/SECURITY-UPGRADE.md) before starting the new image. Verify a consistent backup and preserve the original secrets. Back up S3 separately.
+- The first upgrade signs all users out once. Administrators must enroll TOTP before accessing the dashboard.
+- New and edited public links must expire. Previously permanent links receive a one-time access window (30 days by default) without deleting their files at that deadline. Existing finite expiries remain unchanged.
+
+### Added
+
+- WebAuthn passkeys for passwordless sign-in with any enabled second factor still required, plus new-browser email alerts when SMTP is configured.
+- Configurable session and link lifetimes, encrypted offline local backups with test restores, weekly CI and release-version checks.
+
+### Security
+
+- Require fresh authentication to replace TOTP, keep the current factor active until confirmation and revoke other sessions after replacement.
+- Revoke prior share grants on password or link rotation and require counted transfers for download-limited shares instead of inline previews.
+- Enforce Secure cookies and HSTS on HTTPS, reduce sensitive logging and refresh runtime and build dependencies.
+
 ## [1.2.3] - 2026-10-01
 
 ### Fixed
@@ -156,6 +175,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Path normalization, opaque object keys, ZIP traversal prevention, CSP,
   rate limits, and privacy-preserving audit events
 
+[1.3.0]: https://github.com/Liionboy/veyra/releases/tag/v1.3.0
 [1.2.1]: https://github.com/Liionboy/veyra/releases/tag/v1.2.1
 [1.2.2]: https://github.com/Liionboy/veyra/releases/tag/v1.2.2
 [1.2.3]: https://github.com/Liionboy/veyra/releases/tag/v1.2.3

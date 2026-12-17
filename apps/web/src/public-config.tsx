@@ -13,6 +13,7 @@ export interface PublicConfig {
   accent: string;
   logoUrl: string | null;
   limits: {
+    maxLinkHours: number;
     maxFileBytes: number;
     maxShareBytes: number;
     maxFilesPerShare: number;
@@ -31,6 +32,7 @@ const fallback: PublicConfig = {
   accent: "#755cff",
   logoUrl: null,
   limits: {
+    maxLinkHours: 720,
     maxFileBytes: 10 * 1024 ** 3,
     maxShareBytes: 50 * 1024 ** 3,
     maxFilesPerShare: 500,

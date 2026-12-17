@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -29,8 +29,10 @@ import {
   verifyTotp,
 } from "./auth.js";
 import { config } from "./config.js";
+import { registerPasskeys } from './passkeys.js';
 import {
   type FileRecord,
+  type ShareRecord,
   type ReverseShareRecord,
   type StoredObjectReference,
   type SubmissionFileRecord,
@@ -40,6 +42,7 @@ import {
 } from "./database.js";
 import {
   type EmailSettings,
+  sendDeviceAlert,
   sendEmailChangeVerification,
   sendEmailVerification,
   sendInvitationEmail,
@@ -155,7 +158,7 @@ const reverseShareSchema = z.object({
   title: z.string().min(1).max(100),
   description: z.string().max(1_000).optional(),
   password: z.string().min(8).max(256).optional(),
-  expiresInHours: z.number().int().min(1).max(24 * 365).nullable().default(168),
+  expiresInHours: uploadManifestSchema.shape.options.shape.expiresInHours,
   maxFiles: z.number().int().min(1).max(2_000).default(100),
   maxTotalSize: z.number().int().positive(),
   maxSubmissions: z.number().int().min(1).max(10_000).default(100),
@@ -211,6 +214,7 @@ const twoFactorLoginSchema = z.object({
 
 const passwordSchema = z.object({
   password: z.string().min(1).max(256),
+  code: z.string().min(6).max(32).optional(),
 });
 
 const totpConfirmSchema = z.object({
@@ -258,7 +262,7 @@ const managedShareParamsSchema = z.object({
 });
 
 const updateManagedShareSchema = z.object({
-  expiresInHours: z.number().int().min(1).max(24 * 365).nullable(),
+  expiresInHours: z.number().int().min(1).max(config.VEYRA_MAX_LINK_HOURS),
   maxDownloads: z.number().int().min(1).max(1_000_000).nullable(),
   title: z.string().max(100).nullable(),
   description: z.string().max(1_000).nullable(),
@@ -311,6 +315,12 @@ function readCookie(request: FastifyRequest, name: string): string | undefined {
   return cookie?.[1] ? decodeURIComponent(cookie[1]) : undefined;
 }
 
+// Every password change generates a new random salt. Bind grants to both
+// that generation and the current link so rotating either revokes access.
+function grantScope(share: ShareRecord): string {
+  return hashToken(JSON.stringify([share.id, share.token_hash, share.password_salt]));
+}
+
 function readGrant(request: FastifyRequest): string | undefined {
   const value = request.headers["x-veyra-grant"];
   const headerGrant = Array.isArray(value) ? value[0] : value;
@@ -323,6 +333,7 @@ function httpError(statusCode: number, message: string): Error & { statusCode: n
 }
 
 export interface AppDependencies {
+  sendDeviceAlert?: typeof sendDeviceAlert;
   sendShareEmail?: typeof sendShareEmail;
   sendEmailChangeVerification?: typeof sendEmailChangeVerification;
 }
@@ -346,6 +357,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
   });
 
   const database = new VeyraDatabase(join(config.dataDir, "veyra.db"));
+  database.applyAccessPolicy(config.VEYRA_SESSION_HOURS, config.VEYRA_MAX_LINK_HOURS);
   const storage = new StorageManager(config.dataDir, () =>
     loadStorageSettings(database),
   );
@@ -410,9 +422,15 @@ export function buildApp(dependencies: AppDependencies = {}) {
     }
   }
 
-  function authenticatedUser(request: FastifyRequest): UserRecord | undefined {
+  function sessionHash(request: FastifyRequest): string {
+    return hashToken(readCookie(request, 'veyra_session') ?? '');
+  }
+
+  function authenticatedUser(request: FastifyRequest, enrollment = false): UserRecord | undefined {
     const token = readCookie(request, "veyra_session");
-    return token ? database.findUserForSession(hashToken(token)) : undefined;
+    const user = token ? database.findUserForSession(hashToken(token)) : undefined;
+    if (!enrollment && user?.role === 'admin' && !user.totp_enabled) return undefined;
+    return user;
   }
 
   async function verifyAccountReauthentication(
@@ -451,9 +469,32 @@ export function buildApp(dependencies: AppDependencies = {}) {
     return user;
   }
 
-  function issueSession(userId: string, reply: FastifyReply): void {
+  // Single-node, short-lived, single-use second-factor transactions. Restarting
+  // invalidates outstanding logins, never an enrolled authenticator.
+  const challenges = new Map<string, { until: number; state: string }>();
+  function loginState(user: UserRecord) {
+    return hashToken(JSON.stringify([user.password_hash, user.totp_secret, user.email]));
+  }
+  function beginMfa(user: UserRecord) {
+    for (const [key, pending] of challenges) {
+      if (pending.until <= Date.now()) challenges.delete(key);
+    }
+    if (challenges.size >= 4096) throw httpError(429, 'Please try again later.');
+    const challenge = createLoginChallenge(user.id, config.secret);
+    challenges.set(hashToken(challenge), { until: Date.now() + 300_000, state: loginState(user) });
+    return { requiresTwoFactor: true, challenge };
+  }
+
+  async function finishLogin(user: UserRecord, reply: FastifyReply) {
+    if (user.totp_enabled) return beginMfa(user);
+    await issueSession(user, reply);
+    return { authenticated: true, requiresTwoFactor: false };
+  }
+
+  async function issueSession(user: UserRecord, reply: FastifyReply): Promise<void> {
+    const userId = user.id;
     const token = createPublicToken();
-    const maxAge = 7 * 24 * 60 * 60;
+    const maxAge = config.VEYRA_SESSION_HOURS * 3600;
     database.createSession({
       token_hash: hashToken(token),
       user_id: userId,
@@ -473,6 +514,28 @@ export function buildApp(dependencies: AppDependencies = {}) {
         .filter(Boolean)
         .join("; "),
     );
+    await notifyBrowser(user, reply);
+  }
+
+  async function notifyBrowser(user: UserRecord, reply: FastifyReply) {
+    const request = reply.request;
+    const name = 'veyra_browser';
+    const sign = (stamp: string) => createHmac('sha256', config.secret)
+      .update(JSON.stringify([name, user.id, user.password_hash, stamp])).digest('base64url');
+    const [stamp, signature] = (readCookie(request, name) ?? '').split('.');
+    if (stamp && Number(stamp) > Date.now() && sign(stamp) === signature) return;
+    const ip = anonymizeIp(request.ip, config.ipSalt);
+    database.audit(null, 'auth.new_browser', ip, { userId: user.id });
+    try {
+      const settings = loadEmailSettings();
+      if (!settings) return;
+      await (dependencies.sendDeviceAlert ?? sendDeviceAlert)(settings, user.email);
+      const expiry = String(Date.now() + 90 * 86_400_000);
+      reply.header('Set-Cookie', `${name}=${expiry}.${sign(expiry)}; Max-Age=7776000; HttpOnly; SameSite=Strict; Path=/${config.VEYRA_SECURE_COOKIES ? '; Secure' : ''}`);
+    } catch {
+      request.log.warn('New browser email delivery failed');
+      database.audit(null, 'auth.new_browser_email_failed', ip, { userId: user.id });
+    }
   }
 
   function clearSession(request: FastifyRequest, reply: FastifyReply): void {
@@ -558,6 +621,13 @@ export function buildApp(dependencies: AppDependencies = {}) {
     database.close();
   });
 
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (request.routeOptions.url?.startsWith('/api/v1/auth/')) {
+      reply.header('Cache-Control', 'private, no-store');
+    }
+    return payload;
+  });
+
   app.register(helmet, {
     global: true,
     contentSecurityPolicy: {
@@ -624,6 +694,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
           : null,
       limits: {
         maxFileBytes: config.VEYRA_MAX_FILE_SIZE,
+        maxLinkHours: config.VEYRA_MAX_LINK_HOURS,
         maxShareBytes: policy.maxShareBytes,
         maxFilesPerShare: policy.maxFilesPerShare,
         chunkBytes: config.VEYRA_UPLOAD_CHUNK_SIZE,
@@ -643,8 +714,11 @@ export function buildApp(dependencies: AppDependencies = {}) {
     return reply.send(createReadStream(path));
   });
 
-  app.get("/api/v1/auth/status", async (request) => {
-    const user = authenticatedUser(request);
+  registerPasskeys(app, database, authenticatedUser, sessionHash, verifyAccountReauthentication, finishLogin);
+
+  app.get("/api/v1/auth/status", async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const user = authenticatedUser(request, true);
     const capacity = user ? database.capacityUsage(user.id) : null;
     const policy = loadCapacityPolicy(database);
     const oidcSettings = loadOidcSettings(database);
@@ -851,7 +925,12 @@ export function buildApp(dependencies: AppDependencies = {}) {
       if (user.disabled_at !== null) {
         return reply.redirect("/?oidc=account-disabled");
       }
-      issueSession(user.id, reply);
+      if (user.totp_enabled) {
+        const { challenge } = beginMfa(user);
+        reply.header('Set-Cookie', `veyra_oidc_mfa=${challenge}; Path=/api/v1/auth/login/verify; Max-Age=300; HttpOnly; SameSite=Strict${config.VEYRA_SECURE_COOKIES ? '; Secure' : ''}`);
+        return reply.redirect('/?verify=oidc');
+      }
+      await issueSession(user, reply);
       database.audit(
         null,
         "auth.oidc_login_succeeded",
@@ -890,7 +969,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
       if (!database.createInitialUser(user)) {
         return reply.code(409).send({ message: "Initial setup is already complete." });
       }
-      issueSession(user.id, reply);
+      await issueSession(user, reply);
       database.audit(
         null,
         "auth.setup_completed",
@@ -1174,15 +1253,12 @@ export function buildApp(dependencies: AppDependencies = {}) {
           code: "EMAIL_NOT_VERIFIED",
         });
       }
-      if (user.totp_enabled === 1) {
-        return {
-          requiresTwoFactor: true,
-          challenge: createLoginChallenge(user.id, config.secret),
-        };
+      const fresh = database.findUserById(user.id);
+      if (!fresh || fresh.disabled_at !== null || loginState(user) !== loginState(fresh)) {
+        return reply.code(401).send({ message: 'Please sign in again.' });
       }
-      issueSession(user.id, reply);
-      database.audit(null, "auth.login_succeeded", ipHash);
-      return { authenticated: true, requiresTwoFactor: false };
+      if (!fresh.totp_enabled) database.audit(null, "auth.login_succeeded", ipHash);
+      return finishLogin(fresh, reply);
     },
   );
 
@@ -1191,14 +1267,18 @@ export function buildApp(dependencies: AppDependencies = {}) {
     { config: { rateLimit: { max: 8, timeWindow: "15 minutes" } } },
     async (request, reply) => {
       const body = twoFactorLoginSchema.parse(request.body);
-      const challenge = verifyLoginChallenge(body.challenge, config.secret);
-      const user = challenge
+      const raw = body.challenge === 'oidc-second-factor-cookie'
+        ? readCookie(request, 'veyra_oidc_mfa') ?? '' : body.challenge;
+      const challenge = verifyLoginChallenge(raw, config.secret);
+      const pending = challenges.get(hashToken(raw));
+      const user = challenge && pending && pending.until > Date.now()
         ? database.findUserById(challenge.userId)
         : undefined;
       let valid = false;
 
       if (
         user?.totp_enabled === 1 &&
+        pending?.state === loginState(user) &&
         user.totp_secret &&
         user.email_verified_at !== null &&
         user.disabled_at === null
@@ -1217,7 +1297,8 @@ export function buildApp(dependencies: AppDependencies = {}) {
         database.audit(null, "auth.two_factor_failed", ipHash);
         return reply.code(401).send({ message: "The verification code is invalid." });
       }
-      issueSession(user.id, reply);
+      challenges.delete(hashToken(raw));
+      await issueSession(user, reply);
       database.audit(null, "auth.login_succeeded_2fa", ipHash);
       return { authenticated: true };
     },
@@ -1367,16 +1448,15 @@ export function buildApp(dependencies: AppDependencies = {}) {
     "/api/v1/auth/2fa/setup",
     { config: { rateLimit: { max: 5, timeWindow: "15 minutes" } } },
     async (request, reply) => {
-      const user = authenticatedUser(request);
+      const user = authenticatedUser(request, true);
       if (!user) return reply.code(401).send({ message: "Authentication required." });
-      const { password } = passwordSchema.parse(request.body);
-      if (
-        !(await verifyPassword(password, user.password_salt, user.password_hash))
-      ) {
-        return reply.code(401).send({ message: "The password is incorrect." });
+      const { password, code } = passwordSchema.parse(request.body);
+      if (!(await verifyAccountReauthentication(user, password, code)) ||
+          authenticatedUser(request, true)?.totp_secret !== user.totp_secret) {
+        return reply.code(401).send({ message: "Password or verification code is incorrect." });
       }
       const secret = createTotpSecret();
-      database.setPendingTotp(user.id, encryptValue(secret, config.secret));
+      database.setPendingTotp(user.id, sessionHash(request), encryptValue(secret, config.secret));
       const label = encodeURIComponent(`Veyra:${user.email}`);
       const issuer = encodeURIComponent("Veyra");
       const uri = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
@@ -1389,21 +1469,29 @@ export function buildApp(dependencies: AppDependencies = {}) {
     },
   );
 
-  app.post("/api/v1/auth/2fa/confirm", async (request, reply) => {
-    const user = authenticatedUser(request);
+  app.delete('/api/v1/auth/2fa/setup', async (request, reply) => {
+    const user = authenticatedUser(request, true);
+    if (!user) return reply.code(401).send({ message: 'Authentication required.' });
+    database.cancelTotp(user.id, sessionHash(request));
+    return { cancelled: true };
+  });
+
+  app.post("/api/v1/auth/2fa/confirm", { config: { rateLimit: { max: 8, timeWindow: '10 minutes' } } }, async (request, reply) => {
+    const user = authenticatedUser(request, true);
     if (!user) return reply.code(401).send({ message: "Authentication required." });
     const { code } = totpConfirmSchema.parse(request.body);
-    const refreshed = database.findUserById(user.id);
-    if (!refreshed?.totp_secret) {
+    const pending = database.pendingTotp(user.id, sessionHash(request));
+    if (!pending) {
       return reply.code(409).send({ message: "Start two-factor setup first." });
     }
-    const secret = decryptValue(refreshed.totp_secret, config.secret);
+    const secret = decryptValue(pending, config.secret);
     if (!verifyTotp(secret, code)) {
       return reply.code(400).send({ message: "The authenticator code is invalid." });
     }
     const recoveryCodes = createRecoveryCodes();
     database.enableTotp(
       user.id,
+      sessionHash(request),
       recoveryCodes.map((value) => hashRecoveryCode(value, config.secret)),
     );
     database.audit(
@@ -1417,6 +1505,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
   app.post("/api/v1/auth/2fa/disable", async (request, reply) => {
     const user = authenticatedUser(request);
     if (!user) return reply.code(401).send({ message: "Authentication required." });
+    if (user.role === 'admin') return reply.code(403).send({ message: 'Administrators must keep MFA enabled.' });
     const body = twoFactorDisableSchema.parse(request.body);
     const validPassword = await verifyPassword(
       body.password,
@@ -1432,7 +1521,9 @@ export function buildApp(dependencies: AppDependencies = {}) {
     if (!validPassword || !validCode) {
       return reply.code(401).send({ message: "Password or code is incorrect." });
     }
+    if (authenticatedUser(request)?.totp_secret !== user.totp_secret) return reply.code(401).send();
     database.disableTotp(user.id);
+    clearSession(request, reply);
     database.audit(
       null,
       "auth.two_factor_disabled",
@@ -1985,7 +2076,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
       },
       shares: {
         total: shares.length,
-        active: shares.filter((entry) => entry.status === "ready").length,
+        active: shares.filter((entry) => entry.status === "ready" && !isExpired(entry.expires_at)).length,
         quarantined: shares.filter(
           (entry) => entry.status === "quarantined",
         ).length,
@@ -2145,10 +2236,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
       passwordSalt = password.salt;
     }
     const updated = database.updateManagedShare(user.id, id, {
-      expiresAt:
-        body.expiresInHours === null
-          ? null
-          : Date.now() + body.expiresInHours * 60 * 60 * 1000,
+      expiresAt: Date.now() + body.expiresInHours * 3_600_000,
       maxDownloads: body.maxDownloads,
       title: body.title?.trim() || null,
       description: body.description?.trim() || null,
@@ -2181,6 +2269,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
       if (!share.recipient_email) {
         return reply.code(409).send({ message: "Add a recipient email first." });
       }
+      if (isExpired(share.expires_at)) return reply.code(410).send({message:'This link has expired.'});
       if (!share.token_encrypted) {
         return reply.code(409).send({ message: "Generate a new link before sending email." });
       }
@@ -2510,10 +2599,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
       description: input.description?.trim() || null,
       password_hash: password?.hash ?? null,
       password_salt: password?.salt ?? null,
-      expires_at:
-        input.expiresInHours === null
-          ? null
-          : now + input.expiresInHours * 60 * 60 * 1_000,
+      expires_at: now + input.expiresInHours * 3_600_000,
       max_files: input.maxFiles,
       max_total_size: input.maxTotalSize,
       max_submissions: input.maxSubmissions,
@@ -3028,7 +3114,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
     if (
       requireUnlock &&
       share.password_hash &&
-      !verifyAccessGrant(readGrant(request), share.id, config.secret)
+      !verifyAccessGrant(readGrant(request), grantScope(share), config.secret)
     ) {
       void reply.code(401).send({ message: "Unlock this share first." });
       return undefined;
@@ -3043,7 +3129,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
     const passwordRequired = share.password_hash !== null;
     const unlocked =
       !passwordRequired ||
-      verifyAccessGrant(readGrant(request), share.id, config.secret);
+      verifyAccessGrant(readGrant(request), grantScope(share), config.secret);
     return {
       createdAt: new Date(share.created_at).toISOString(),
       expiresAt:
@@ -3063,7 +3149,8 @@ export function buildApp(dependencies: AppDependencies = {}) {
         ? database.listFiles(share.id).map((file) => ({
             ...publicFile(file),
             directUrl: `/api/v1/shares/${encodeURIComponent(token)}/files/${file.id}`,
-            previewUrl: isPreviewable(file.mime_type)
+            previewable: share.max_downloads === null && isPreviewable(file.mime_type),
+            previewUrl: share.max_downloads === null && isPreviewable(file.mime_type)
               ? `/api/v1/shares/${encodeURIComponent(token)}/files/${file.id}/preview`
               : null,
           }))
@@ -3102,7 +3189,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
         return reply.code(404).send({ message: "This share does not exist or has expired." });
       }
       if (!share.password_hash || !share.password_salt) {
-        return { grant: createAccessGrant(share.id, config.secret) };
+        return { grant: createAccessGrant(grantScope(share), config.secret) };
       }
 
       const valid = await verifyPassword(
@@ -3115,7 +3202,7 @@ export function buildApp(dependencies: AppDependencies = {}) {
       if (!valid) {
         return reply.code(401).send({ message: "The password is incorrect." });
       }
-      const grant = createAccessGrant(share.id, config.secret);
+      const grant = createAccessGrant(grantScope(share), config.secret);
       reply.header(
         "Set-Cookie",
         [
@@ -3180,6 +3267,9 @@ export function buildApp(dependencies: AppDependencies = {}) {
         .parse(request.params);
       const share = availableShare(token, request, reply, true);
       if (!share) return;
+      if (share.max_downloads !== null) {
+        return reply.code(403).send({ message: 'Preview disabled for download-limited links.' });
+      }
       const file = database.findFile(share.id, fileId);
       if (
         !file ||
@@ -3319,10 +3409,10 @@ export function buildApp(dependencies: AppDependencies = {}) {
           : 500;
     request.log.warn(
       {
-        err: error,
+        errorType: normalized.name,
         method: request.method,
-        path: request.url.split("?", 1)[0] || "/",
-        ip: request.ip,
+        route: request.routeOptions.url,
+        client: anonymizeIp(request.ip, config.ipSalt),
         statusCode,
       },
       "Request failed",

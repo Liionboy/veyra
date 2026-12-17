@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { totpCode } from './auth.js';
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +40,7 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
     confirmationUrl: string;
   }> = [];
   const app = buildApp({
+    sendDeviceAlert: async () => {},
     sendShareEmail: async (_settings, recipient, shareDetails) => {
       deliveredShareEmails.push({
         recipient,
@@ -79,6 +81,18 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
     assert.equal(setup.statusCode, 201, setup.body);
     const cookie = cookieValue(setup.headers["set-cookie"]);
     const authenticated = { cookie };
+    const enrolled = await app.inject({method:'POST',url:'/api/v1/auth/2fa/setup',headers:authenticated,
+      payload:{password:'correct horse battery staple'}});
+    assert.equal(enrolled.statusCode, 200);
+    const code = () => totpCode(enrolled.json().secret);
+    const confirmed = await app.inject({method:'POST',url:'/api/v1/auth/2fa/confirm',headers:authenticated,payload:{code:code()}});
+    assert.equal(confirmed.statusCode, 200);
+    async function verifyLogin(challenge: string) {
+      assert.ok(challenge);
+      const verified = await app.inject({method:'POST',url:'/api/v1/auth/login/verify',payload:{challenge,code:code()}});
+      assert.equal(verified.statusCode,200);
+      return cookieValue(verified.headers['set-cookie']);
+    }
 
     const secondLogin = await app.inject({
       method: "POST",
@@ -89,7 +103,7 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
       },
     });
     assert.equal(secondLogin.statusCode, 200, secondLogin.body);
-    const secondCookie = cookieValue(secondLogin.headers["set-cookie"]);
+    const secondCookie = await verifyLogin(secondLogin.json().challenge);
     const sessions = await app.inject({
       method: "GET",
       url: "/api/v1/auth/sessions",
@@ -554,6 +568,7 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
       headers: authenticated,
       payload: {
         email: "pending@example.test",
+        code: code(),
         currentPassword: "correct horse battery staple",
       },
     });
@@ -582,6 +597,7 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
       payload: {
         currentPassword: "correct horse battery staple",
         newPassword: "new secure horse battery staple",
+        code: code(),
       },
     });
     assert.equal(passwordChange.statusCode, 200, passwordChange.body);
@@ -614,9 +630,7 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
       },
     });
     assert.equal(loginAfterPasswordChange.statusCode, 200);
-    const updatedPasswordCookie = cookieValue(
-      loginAfterPasswordChange.headers["set-cookie"],
-    );
+    const updatedPasswordCookie = await verifyLogin(loginAfterPasswordChange.json().challenge);
     const updatedPasswordSession = { cookie: updatedPasswordCookie };
 
     const confirmedEmailChangeRequest = await app.inject({
@@ -626,6 +640,7 @@ test("resumable shares, preview, ZIP, reverse inbox, and admin privacy work end 
       payload: {
         email: "new-admin@example.test",
         currentPassword: "new secure horse battery staple",
+        code: code(),
       },
     });
     assert.equal(confirmedEmailChangeRequest.statusCode, 200);

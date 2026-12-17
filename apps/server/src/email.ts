@@ -59,6 +59,15 @@ export async function verifyEmailSettings(settings: EmailSettings): Promise<void
   await transportFor(settings).verify();
 }
 
+export async function sendDeviceAlert(settings: EmailSettings, recipient: string): Promise<void> {
+  await transportFor(settings).sendMail({
+    from: { name: settings.fromName, address: settings.fromAddress },
+    to: { name: '', address: recipient },
+    subject: 'Veyra: sign-in from a new browser',
+    text: `A browser not previously recognized for your account signed in at ${new Date().toISOString()}.\n\nIf this was not you, open Veyra directly, revoke unknown sessions in Settings, review passkeys and change your password. Clearing cookies can also trigger this notice.`,
+  });
+}
+
 export async function sendPasswordReset(
   settings: EmailSettings,
   recipient: string,

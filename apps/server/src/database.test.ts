@@ -70,6 +70,40 @@ test("legacy single-user databases migrate the existing account to verified admi
   temporary.cleanup();
 });
 
+test("pre-policy sessions expire once; legacy public access ends without purging files", () => {
+  const tmp = temporaryDatabase();
+  const original = new VeyraDatabase(tmp.path);
+  original.createInitialUser(user('admin','admin@example.test','admin',true));
+  const now = Date.now();
+  const session = {user_id:'admin',token_hash:'old',created_at:now,expires_at:now+86_400_000};
+  original.createSession(session);
+  original.close();
+  const prior = new DatabaseSync(tmp.path);
+  prior.exec(`DELETE FROM schema_migrations WHERE version=3;
+    DROP TABLE pending_totp; DROP TABLE passkeys;
+    INSERT INTO shares(id,token_hash,created_at,owner_id) VALUES ('old','public',1,'admin');
+    INSERT INTO reverse_shares(id,owner_id,token_hash,token_encrypted,title,max_files,max_total_size,created_at)
+      VALUES ('inbox','admin','inbox','test','Inbox',1,20,1);`);
+  prior.close();
+  const migrated = new VeyraDatabase(tmp.path);
+  migrated.applyAccessPolicy(2,48);
+  assert.equal(migrated.findUserForSession('old'),undefined);
+  const cutoff = migrated.findShareByToken('public')?.expires_at;
+  assert.ok(cutoff && cutoff >= now + 48 * 3_600_000);
+  assert.equal(migrated.findReverseShareByToken('inbox')?.expires_at,cutoff);
+  migrated.createSession({...session,token_hash:'new'});
+  migrated.close();
+  const reopened = new VeyraDatabase(tmp.path);
+  reopened.applyAccessPolicy(2,72);
+  assert.equal(reopened.findUserForSession('new')?.id,'admin');
+  assert.equal(reopened.findUserForSession('new',now+7_200_001),undefined);
+  assert.equal(reopened.findShareByToken('public')?.expires_at,cutoff);
+  reopened.deleteExpired(cutoff+1);
+  assert.equal(reopened.findShareById('old')?.id,'old');
+  reopened.close();
+  tmp.cleanup();
+});
+
 test("unverified and disabled members cannot use sessions", () => {
   const temporary = temporaryDatabase();
   const database = new VeyraDatabase(temporary.path);
