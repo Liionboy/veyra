@@ -118,6 +118,7 @@ export function hashRecoveryCode(code: string, secret: string): string {
 }
 
 interface LoginChallenge {
+  nonce: string;
   userId: string;
   expiresAt: number;
   purpose: "login-2fa";
@@ -125,6 +126,7 @@ interface LoginChallenge {
 
 export function createLoginChallenge(userId: string, secret: string): string {
   const payload: LoginChallenge = {
+    nonce: randomBytes(16).toString('base64url'),
     userId,
     expiresAt: Math.floor(Date.now() / 1000) + 5 * 60,
     purpose: "login-2fa",

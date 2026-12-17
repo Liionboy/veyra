@@ -43,8 +43,8 @@ to one incomplete upload session.
 - TOTP secrets, SMTP passwords, S3 secrets, and OIDC client secrets are
   encrypted with an instance-secret-derived key.
 - TOTP recovery codes are stored as keyed hashes and consumed once.
-- Session cookies are `HttpOnly`, `SameSite=Strict`, seven-day capabilities.
-  Production deployments must also enable the `Secure` flag.
+- Session cookies are `HttpOnly`, `SameSite=Strict`, with configurable absolute lifetime (default seven days). An HTTPS base URL enforces `Secure` automatically.
+- Administrators must use TOTP. Replacing a factor requires fresh proof and separate, encrypted, session-bound enrollment. WebAuthn replaces a sign-in password, not an enabled second factor. See the [security upgrade guide](docs/SECURITY-UPGRADE.md).
 - Password resets expire after 30 minutes and revoke all existing sessions.
 - OIDC uses Authorization Code with PKCE, state, and nonce. Veyra does not
   auto-link accounts by matching email addresses.
@@ -94,7 +94,7 @@ fail-closed.
 - optional HSTS when secure cookies are enabled
 - route-specific and global request throttling
 - safe inline preview allowlist; HTML and SVG are never served inline
-- sandboxed preview frames and Range support for media/PDF
+- sandboxed preview frames and Range support on unlimited shares only; limited shares require counted downloads
 - `no-store` on sensitive metadata, grants, previews, and files
 
 ### Authorization and administrator privacy

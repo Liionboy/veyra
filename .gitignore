@@ -8,5 +8,7 @@ dist/
 data/
 coverage/
 backups/
+*.gpg
+*.key
 *.log
 .DS_Store

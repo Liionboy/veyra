@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  schedule:
+    - cron: '17 4 * * 2'
   push:
     branches: [main]
   pull_request:
@@ -25,9 +27,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: python3 scripts/test_backup.py
       - run: npm audit --audit-level=high
 
   container:
+    if: ${{ !cancelled() }}
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

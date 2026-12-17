@@ -1,3 +1,5 @@
+import { browserSupportsWebAuthn, startAuthentication, startRegistration,
+  type PublicKeyCredentialCreationOptionsJSON, type PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -122,6 +124,16 @@ interface ReverseShareDetails {
 
 interface ApiError {
   message?: string;
+}
+
+function useExpiry() {
+  const maximum = usePublicConfig().limits.maxLinkHours;
+  const [selected, setSelected] = useState('168');
+  const hours = [...new Set([1, 24, 168, 720, maximum])].filter(h => h <= maximum);
+  const choices = hours.map(h => <option key={h} value={h}>
+    {h % 24 === 0 ? `${h / 24} day${h === 24 ? '' : 's'}` : `${h} hour${h === 1 ? '' : 's'}`}
+  </option>);
+  return [String(Math.min(Number(selected), maximum)), setSelected, choices] as const;
 }
 
 interface AuthStatus {
@@ -413,7 +425,7 @@ function UploadPanel() {
   const [files, setFiles] = useState<SelectedUploadFile[]>([]);
   const [dragging, setDragging] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
-  const [expiresInHours, setExpiresInHours] = useState("168");
+  const [expiresInHours, setExpiresInHours, expiryChoices] = useExpiry();
   const [password, setPassword] = useState("");
   const [maxDownloads, setMaxDownloads] = useState("");
   const [title, setTitle] = useState("");
@@ -547,8 +559,7 @@ function UploadPanel() {
           size: file.size,
         })),
         options: {
-          expiresInHours:
-            expiresInHours === "never" ? null : Number(expiresInHours),
+          expiresInHours: Number(expiresInHours),
           password: password || undefined,
           maxDownloads: maxDownloads ? Number(maxDownloads) : null,
           title: title || undefined,
@@ -886,11 +897,7 @@ function UploadPanel() {
               disabled={settingsLocked}
               onChange={(event) => setExpiresInHours(event.target.value)}
             >
-              <option value="1">After 1 hour</option>
-              <option value="24">After 1 day</option>
-              <option value="168">After 7 days</option>
-              <option value="720">After 30 days</option>
-              <option value="never">Never</option>
+              {expiryChoices}
             </select>
           </label>
           <div className="password-option">
@@ -932,7 +939,7 @@ function UploadPanel() {
           </div>
           <label>
             <span>
-              <Gauge /> Download limit
+              <Gauge /> Download limit {maxDownloads && '(preview off)'}
             </span>
             <input
               type="number"
@@ -1274,7 +1281,7 @@ function LoginPage({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [challenge, setChallenge] = useState("");
+  const [challenge, setChallenge] = useState(new URLSearchParams(location.search).get('verify') === 'oidc' ? 'oidc-second-factor-cookie' : '');
   const [code, setCode] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -1297,6 +1304,20 @@ function LoginPage({
     setError(messages[oidcError] ?? "Single sign-on could not be completed.");
   }, []);
 
+  async function passkeyLogin() {
+    setBusy(true); setError('');
+    try {
+      const optionsJSON = await jsonRequest<PublicKeyCredentialRequestOptionsJSON>('/api/v1/auth/passkeys/login/options', {method:'POST'});
+      const response = await startAuthentication({optionsJSON});
+      const result = await jsonRequest<{challenge?:string}>('/api/v1/auth/passkeys/login/verify', {
+        method:'POST', body:JSON.stringify({response}),
+      });
+      if (result.challenge) setChallenge(result.challenge);
+      else onDone();
+    } catch { setError('Passkey sign-in was cancelled or failed. Try again or use your password.'); }
+    finally { setBusy(false); }
+  }
+
   async function login(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
@@ -1307,6 +1328,7 @@ function LoginPage({
           method: "POST",
           body: JSON.stringify({ challenge, code }),
         });
+        if (challenge === 'oidc-second-factor-cookie') history.replaceState(null, '', '/');
         onDone();
         return;
       }
@@ -1467,6 +1489,7 @@ function LoginPage({
           )}
           {error && <p className="form-error">{error}</p>}
           <button className="primary-button" disabled={busy}>{busy ? "Checking…" : challenge ? "Verify and sign in" : "Sign in"} <ArrowRight /></button>
+          {!challenge && browserSupportsWebAuthn() && <button className="ghost-button" type="button" disabled={busy} onClick={passkeyLogin}><Fingerprint /> Sign in with a passkey</button>}
           {!challenge && publicConfig.oidc.enabled && (
             <>
               <div className="auth-divider"><span>or</span></div>
@@ -1632,7 +1655,7 @@ function ShareManagerCard({
 }) {
   const { copied, copy } = useClipboard();
   const [busy, setBusy] = useState(false);
-  const [expiresInHours, setExpiresInHours] = useState("168");
+  const [expiresInHours, setExpiresInHours, expiryChoices] = useExpiry();
   const [maxDownloads, setMaxDownloads] = useState(
     share.maxDownloads === null ? "" : String(share.maxDownloads),
   );
@@ -1690,8 +1713,7 @@ function ShareManagerCard({
       await jsonRequest(`/api/v1/me/shares/${share.id}`, {
         method: "PATCH",
         body: JSON.stringify({
-          expiresInHours:
-            expiresInHours === "never" ? null : Number(expiresInHours),
+          expiresInHours: Number(expiresInHours),
           maxDownloads: maxDownloads ? Number(maxDownloads) : null,
           title: title || null,
           description: description || null,
@@ -1851,7 +1873,7 @@ function ShareManagerCard({
           <label><span>Share name</span><input maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Optional title" /></label>
           <label><span>Recipient email</span><input type="email" maxLength={254} value={recipientEmail} onChange={(event) => setRecipientEmail(event.target.value)} placeholder="name@example.com" /></label>
           <label className="wide"><span>Description</span><textarea maxLength={1000} rows={3} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Optional context or instructions" /></label>
-          <label><span>Extend expiry</span><select value={expiresInHours} onChange={(event) => setExpiresInHours(event.target.value)}><option value="1">1 hour from now</option><option value="24">1 day from now</option><option value="168">7 days from now</option><option value="720">30 days from now</option><option value="never">Never</option></select></label>
+          <label><span>Extend expiry</span><select value={expiresInHours} onChange={(event) => setExpiresInHours(event.target.value)}>{expiryChoices}</select></label>
           <label><span>Download limit</span><input type="number" min="1" max="1000000" value={maxDownloads} onChange={(event) => setMaxDownloads(event.target.value)} placeholder="Unlimited" /></label>
           <label><span>Password</span><select value={passwordAction} onChange={(event) => setPasswordAction(event.target.value as typeof passwordAction)}><option value="keep">Keep current setting</option><option value="change">Set new password</option><option value="remove">Remove password</option></select></label>
           {passwordAction === "change" && <label><span>New password</span><input type="password" minLength={8} required value={newPassword} onChange={(event) => setNewPassword(event.target.value)} /></label>}
@@ -2011,7 +2033,7 @@ function UploadRequestsPage({ onLogout }: { onLogout: () => void }) {
   const [maxFiles, setMaxFiles] = useState("100");
   const [maxSizeGiB, setMaxSizeGiB] = useState("10");
   const [maxSubmissions, setMaxSubmissions] = useState("100");
-  const [expiresInHours, setExpiresInHours] = useState("168");
+  const [expiresInHours, setExpiresInHours, expiryChoices] = useExpiry();
   const [shownQr, setShownQr] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2047,8 +2069,7 @@ function UploadRequestsPage({ onLogout }: { onLogout: () => void }) {
           title,
           description: description || undefined,
           password: password || undefined,
-          expiresInHours:
-            expiresInHours === "never" ? null : Number(expiresInHours),
+          expiresInHours: Number(expiresInHours),
           maxFiles: Number(maxFiles),
           maxTotalSize: Number(maxSizeGiB) * 1024 ** 3,
           maxSubmissions: Number(maxSubmissions),
@@ -2172,10 +2193,7 @@ function UploadRequestsPage({ onLogout }: { onLogout: () => void }) {
             <label>
               <span>Expires</span>
               <select value={expiresInHours} onChange={(event) => setExpiresInHours(event.target.value)}>
-                <option value="24">1 day</option>
-                <option value="168">7 days</option>
-                <option value="720">30 days</option>
-                <option value="never">Never</option>
+                {expiryChoices}
               </select>
             </label>
             <label>
@@ -3298,6 +3316,52 @@ function AdminPlatformSettings() {
   );
 }
 
+function PasskeySettings({mfa,onChanged}:{mfa:boolean;onChanged:()=>void}) {
+  const [keys,setKeys] = useState<{id:string;created_at:number}[]>([]);
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  const [remove,setRemove] = useState('');
+  const root = '/api/v1/auth/passkeys';
+  async function refreshKeys() {
+    try { setKeys(await jsonRequest(root)); }
+    catch { setError('Could not load passkeys. Check the configured HTTPS address.'); }
+  }
+  useEffect(() => { void refreshKeys(); }, []);
+  async function submit(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const proof = Object.fromEntries(new FormData(form));
+    setBusy(true); setError('');
+    try {
+      if (remove) {
+        await jsonRequest(`${root}/remove`,{method:'POST',body:JSON.stringify({...proof,id:remove})});
+      } else {
+        const optionsJSON = await jsonRequest<PublicKeyCredentialCreationOptionsJSON>(`${root}/register/options`,{method:'POST',body:JSON.stringify(proof)});
+        const response = await startRegistration({optionsJSON});
+        await jsonRequest(`${root}/register/verify`,{method:'POST',body:JSON.stringify({response})});
+      }
+      setRemove(''); await refreshKeys(); onChanged();
+    } catch (e) { setError(e instanceof Error ? e.message : 'Passkey request failed.'); }
+    finally { form.reset(); setBusy(false); }
+  }
+  return <section className="settings-card passkey-card">
+    <div className="settings-card-heading"><span><Fingerprint /></span><div><h2>Passkeys</h2><p>Use your device instead of a password at sign-in. Two-factor verification still applies.</p></div></div>
+    {keys.map(key=><div className="passkey-row" key={key.id}>
+      <span>Added {new Date(key.created_at).toLocaleString()} · {key.id.slice(-6)}</span>
+      <button type="button" className="ghost-button compact" disabled={busy} onClick={()=>setRemove(key.id)}>Remove</button>
+    </div>)}
+    {error && <p role="alert" className="form-error">{error}</p>}
+    {remove && <p>Remove passkey ending in {remove.slice(-6)}? Other sessions will be signed out.</p>}
+    <form className="inline-setting-form" onSubmit={submit} key={remove}>
+      <label><span>Current password</span><input name="password" type="password" autoComplete="current-password" required /></label>
+      {mfa && <label><span>Authenticator or recovery code</span><input name="code" autoComplete="one-time-code" required /></label>}
+      <button className="primary-button compact" disabled={busy || (!remove && !browserSupportsWebAuthn())}>{remove?'Confirm removal':'Add passkey'}</button>
+      {remove && <button type="button" disabled={busy} className="text-button" onClick={()=>setRemove('')}>Cancel</button>}
+    </form>
+    {!browserSupportsWebAuthn() && <p>To add a passkey, use a supported browser over HTTPS.</p>}
+  </section>;
+}
+
 function SettingsPage({
   status,
   onLogout,
@@ -3318,6 +3382,8 @@ function SettingsPage({
   });
   const [passwordConfigured, setPasswordConfigured] = useState(false);
   const [accountPassword, setAccountPassword] = useState("");
+  const [oldFactor,setOldFactor] = useState('');
+  const enrollment = status.user?.role === 'admin' && !status.user.twoFactorEnabled;
   const [setupData, setSetupData] = useState<{ secret: string; qrCode: string } | null>(null);
   const [totpCodeValue, setTotpCodeValue] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
@@ -3329,7 +3395,7 @@ function SettingsPage({
   const { copied, copy } = useClipboard();
 
   useEffect(() => {
-    if (status.user?.role !== "admin") return;
+    if (status.user?.role !== "admin" || enrollment) return;
     void jsonRequest<null | (Omit<EmailForm, "password"> & { passwordConfigured: boolean })>(
       "/api/v1/admin/email",
     )
@@ -3343,11 +3409,11 @@ function SettingsPage({
       })
       .catch((requestError) => setError(requestError.message));
     void loadUsers();
-  }, []);
+  }, [enrollment]);
 
   useEffect(() => {
-    void loadSessions();
-  }, []);
+    if (!enrollment) void loadSessions();
+  }, [enrollment]);
 
   async function loadSessions() {
     try {
@@ -3402,9 +3468,10 @@ function SettingsPage({
     try {
       const value = await jsonRequest<{ secret: string; qrCode: string }>(
         "/api/v1/auth/2fa/setup",
-        { method: "POST", body: JSON.stringify({ password: accountPassword }) },
+        { method: "POST", body: JSON.stringify({ password: accountPassword, code: oldFactor || undefined }) },
       );
       setSetupData(value);
+      setOldFactor('');
       setAccountPassword("");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "2FA setup failed.");
@@ -3422,7 +3489,6 @@ function SettingsPage({
       setRecoveryCodes(value.recoveryCodes);
       setSetupData(null);
       setTotpCodeValue("");
-      onRefresh();
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Code verification failed.");
     } finally { setBusy(false); }
@@ -3532,8 +3598,8 @@ function SettingsPage({
         <div className="settings-heading"><div><p className="eyebrow">{isAdmin ? "Instance control" : "Account control"}</p><h1>{isAdmin ? "Security & access" : "Account security"}</h1><p>{isAdmin ? "Manage your protection, members, registration, and outbound email." : "Manage the protection of your personal Veyra account."}</p></div><a className="ghost-button" href="/">Back to sharing</a></div>
         {error && <p className="settings-alert error">{error}</p>}
         {message && <p className="settings-alert success">{message}</p>}
-        <AppearanceSettings />
-        {status.user?.storage && (
+        {enrollment ? <p className="settings-alert">Administrators must set up an authenticator before continuing. Save your recovery codes offline.</p> : <AppearanceSettings />}
+        {!enrollment && status.user?.storage && (
           <section className="settings-card">
             <div className="settings-card-heading">
               <span><HardDrive /></span>
@@ -3574,24 +3640,29 @@ function SettingsPage({
               <h3>Save these recovery codes now</h3>
               <p>Each code works once. They will not be shown again.</p>
               <div className="recovery-grid">{recoveryCodes.map((value) => <code key={value}>{value}</code>)}</div>
+              <button type="button" className="primary-button compact" onClick={()=>{setRecoveryCodes([]);onRefresh();if(!enrollment) void loadSessions();}}>I saved my recovery codes</button>
               <button className="ghost-button" type="button" onClick={() => copy(recoveryCodes.join("\n"))}>{copied ? <Check /> : <Copy />} {copied ? "Copied" : "Copy all codes"}</button>
             </div>
           ) : setupData ? (
             <form className="two-factor-setup" onSubmit={confirmTwoFactor}>
               <img src={setupData.qrCode} alt="TOTP QR code" />
+              <button type="button" disabled={busy} className="ghost-button" onClick={async()=>{
+                try {await jsonRequest('/api/v1/auth/2fa/setup',{method:'DELETE'});setSetupData(null);setTotpCodeValue('');setError('');}
+                catch {setError('Could not cancel setup. Please try again.');}
+              }}>Cancel setup</button>
               <div><h3>Scan with your authenticator</h3><p>Or enter this secret manually:</p><code>{setupData.secret}</code><label><span>Six-digit code</span><input type="text" inputMode="numeric" pattern="[0-9]{6}" required value={totpCodeValue} onChange={(event) => setTotpCodeValue(event.target.value)} placeholder="000000" /></label><button className="primary-button compact" disabled={busy}>Confirm and generate recovery codes</button></div>
             </form>
-          ) : status.user?.twoFactorEnabled ? (
-            <div className="setting-summary"><ShieldCheck /><span><strong>Two-factor authentication is active</strong><small>{status.user.recoveryCodesRemaining} unused recovery codes remain.</small></span></div>
           ) : (
             <form className="inline-setting-form" onSubmit={startTwoFactor}>
+              {status.user?.twoFactorEnabled && <label><span>Current code or recovery code ({status.user.recoveryCodesRemaining} left)</span><input required autoComplete="one-time-code" value={oldFactor} onChange={event=>setOldFactor(event.target.value)} /></label>}
               <label><span>Confirm your account password</span><input type="password" required value={accountPassword} onChange={(event) => setAccountPassword(event.target.value)} /></label>
-              <button className="primary-button compact" disabled={busy}>Set up authenticator <ArrowRight /></button>
+              <button className="primary-button compact" disabled={busy}>{status.user?.twoFactorEnabled?'Replace authenticator':'Set up authenticator'} <ArrowRight /></button>
             </form>
           )}
         </section>
-        <section className="settings-card">
-          <div className="settings-card-heading"><span><Clock3 /></span><div><h2>Active sessions</h2><p>Review sign-ins and remotely sign out sessions you no longer recognize.</p></div><span className="status-badge enabled">{sessions.length} active</span></div>
+        {!enrollment && <PasskeySettings mfa={Boolean(status.user?.twoFactorEnabled)} onChanged={loadSessions} />}
+        {!enrollment && <section className="settings-card">
+          <div className="settings-card-heading"><span><Clock3 /></span><div><h2>Active sessions</h2><p>Review sign-ins and remotely sign out sessions you no longer recognize. {status.emailConfigured?'New browser alerts are sent by email.':'Configure SMTP for new browser alerts.'}</p></div><span className="status-badge enabled">{sessions.length} active</span></div>
           <div className="session-list">
             {sessions.map((session) => (
               <div className="session-row" key={session.id}>
@@ -3600,8 +3671,8 @@ function SettingsPage({
               </div>
             ))}
           </div>
-        </section>
-        {isAdmin && (
+        </section>}
+        {isAdmin && !enrollment && (
           <>
             <section className="settings-card">
               <div className="settings-card-heading"><span><UserPlus /></span><div><h2>Member registration</h2><p>Control whether new people can create an account on this Veyra instance.</p></div><span className={`status-badge ${status.registrationEnabled ? "enabled" : ""}`}>{status.registrationEnabled ? "Open" : "Closed"}</span></div>
@@ -4356,7 +4427,7 @@ function AuthenticatedApp() {
       />
     );
   }
-  if (window.location.pathname === "/settings") return <SettingsPage status={status} onLogout={logout} onRefresh={refresh} />;
+  if ((status.user?.role === 'admin' && !status.user.twoFactorEnabled) || window.location.pathname === "/settings") return <SettingsPage status={status} onLogout={logout} onRefresh={refresh} />;
   if (window.location.pathname === "/profile") return <ProfilePage status={status} onLogout={logout} />;
   if (window.location.pathname === "/shares") return <MySharesPage onLogout={logout} />;
   if (window.location.pathname === "/requests") return <UploadRequestsPage onLogout={logout} />;

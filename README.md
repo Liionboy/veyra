@@ -18,6 +18,8 @@
   <img src="docs/assets/veyra-dashboard.png" alt="Veyra dashboard" width="1000">
 </p>
 
+**Upgrading to 1.3.0?** Read the [security upgrade and recovery guide](docs/SECURITY-UPGRADE.md) and verify your backup before starting the new server. The migration signs everyone out once, requires administrator TOTP and sets a deadline for previously permanent public links.
+
 Veyra is a modern, security-focused file-sharing platform for a single
 self-hosted server. It combines resumable uploads, private recipient links,
 reverse upload requests, multi-user administration, optional malware
@@ -52,7 +54,8 @@ copied from either project.
 ### Identity and administration
 
 - Local accounts with salted `scrypt` passwords
-- TOTP two-factor authentication and one-time recovery codes
+- TOTP two-factor authentication (required for administrators) and one-time recovery codes
+- WebAuthn passkeys for sign-in and new-browser alerts when SMTP is configured
 - Expiring, revocable invitation onboarding and optional controlled registration
 - OIDC Authorization Code flow with PKCE, state, and nonce validation
 - Per-user, per-share, and instance storage quotas
@@ -323,7 +326,7 @@ one application replica are deliberate operational boundaries in v1.0.
 Stable images are published at
 [adrianbrisca/veyra](https://hub.docker.com/r/adrianbrisca/veyra).
 
-- `1.2.1` — release tag
+- `1.3.0` — release tag
 - `latest` — newest stable release
 - Seven-character commit SHA — immutable source reference
 

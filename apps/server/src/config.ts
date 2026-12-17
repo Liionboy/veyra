@@ -51,12 +51,19 @@ const schema = z.object({
     .default(24),
   VEYRA_TRUST_PROXY: booleanFromString,
   VEYRA_SECURE_COOKIES: booleanFromString,
+  VEYRA_SESSION_HOURS: z.coerce.number().int().min(1).max(720).default(168),
+  VEYRA_MAX_LINK_HOURS: z.coerce.number().int().min(1).max(8760).default(720),
   VEYRA_IP_SALT: z.string().min(16).optional(),
   VEYRA_IP_SALT_FILE: z.string().optional(),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 
 const values = schema.parse(process.env);
+const base = new URL(values.VEYRA_BASE_URL);
+if (!['https:', 'http:'].includes(base.protocol) || base.username || base.password) {
+  throw new Error('Use an HTTP(S) base URL without credentials.');
+}
+if (base.protocol === 'https:') values.VEYRA_SECURE_COOKIES = true;
 const ephemeralSecret = randomBytes(48).toString("base64url");
 const readSecret = (path: string | undefined): string | undefined => {
   if (!path) return undefined;

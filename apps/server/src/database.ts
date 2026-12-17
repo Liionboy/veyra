@@ -232,8 +232,36 @@ export interface ObjectDeletionRecord extends StoredObjectReference {
   next_attempt_at: number;
 }
 
+export interface PasskeyRecord {
+  id: string;
+  user_id: string;
+  public_key: Uint8Array;
+  counter: number;
+  created_at: number;
+}
+
 export class VeyraDatabase {
   private readonly db: DatabaseSync;
+  private legacyDeadline?: number;
+
+  // Give legacy permanent links a one-time grace period. Do not write their
+  // access deadline to expires_at: the purge job would delete existing files.
+  applyAccessPolicy(sessionHours: number, linkHours: number): void {
+    this.db.prepare('UPDATE sessions SET expires_at = MIN(expires_at, created_at + ?)')
+      .run(sessionHours * 3_600_000);
+    const key = 'auth.legacy_link_deadline';
+    const prior = this.getSetting(key);
+    this.legacyDeadline = Math.min(Number(prior ?? Infinity), Date.now() + linkHours * 3_600_000);
+    if (!Number.isSafeInteger(this.legacyDeadline)) throw Error('Invalid legacy link deadline');
+    if (String(this.legacyDeadline) !== prior) this.setSetting(key, String(this.legacyDeadline));
+  }
+
+  private accessDeadline<T extends {expires_at:number|null} | undefined>(record:T):T {
+    if (record && record.expires_at === null && this.legacyDeadline !== undefined) {
+      record.expires_at = this.legacyDeadline;
+    }
+    return record;
+  }
 
   constructor(databasePath: string) {
     mkdirSync(dirname(databasePath), { recursive: true });
@@ -317,6 +345,22 @@ export class VeyraDatabase {
         token_hash TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS passkeys (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        public_key BLOB NOT NULL,
+        counter INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS passkeys_owner ON passkeys(user_id);
+
+      CREATE TABLE IF NOT EXISTS pending_totp (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        session_hash TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+        secret TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       );
 
@@ -698,6 +742,10 @@ export class VeyraDatabase {
       VALUES (1, unixepoch('now') * 1000);
       INSERT OR IGNORE INTO schema_migrations (version, applied_at)
       VALUES (2, unixepoch('now') * 1000);
+      -- Sessions issued before the MFA policy carry no proof of a second factor.
+      DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=3);
+      INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+      VALUES (3, unixepoch('now') * 1000);
     `);
   }
 
@@ -765,14 +813,14 @@ export class VeyraDatabase {
   }
 
   findShareByToken(token: string): ShareRecord | undefined {
-    return this.db
+    return this.accessDeadline(this.db
       .prepare(
         `SELECT shares.* FROM shares
          LEFT JOIN users ON users.id = shares.owner_id
          WHERE shares.token_hash = ?
            AND (shares.owner_id IS NULL OR users.disabled_at IS NULL)`,
       )
-      .get(token) as ShareRecord | undefined;
+      .get(token) as ShareRecord | undefined);
   }
 
   findShareById(id: string): ShareRecord | undefined {
@@ -834,7 +882,7 @@ export class VeyraDatabase {
   }
 
   listManagedShares(userId: string): ManagedShareRecord[] {
-    return this.db
+    return (this.db
       .prepare(
         `SELECT shares.*,
            COUNT(files.id) AS file_count
@@ -844,13 +892,13 @@ export class VeyraDatabase {
          GROUP BY shares.id
          ORDER BY shares.created_at DESC`,
       )
-      .all(userId) as unknown as ManagedShareRecord[];
+      .all(userId) as unknown as ManagedShareRecord[]).map(row => this.accessDeadline(row));
   }
 
   findManagedShare(userId: string, shareId: string): ShareRecord | undefined {
-    return this.db
+    return this.accessDeadline(this.db
       .prepare("SELECT * FROM shares WHERE id = ? AND owner_id = ?")
-      .get(shareId, userId) as ShareRecord | undefined;
+      .get(shareId, userId) as ShareRecord | undefined);
   }
 
   rotateManagedShareToken(
@@ -1795,30 +1843,30 @@ export class VeyraDatabase {
   }
 
   findReverseShareByToken(tokenHash: string): ReverseShareRecord | undefined {
-    return this.db
+    return this.accessDeadline(this.db
       .prepare(
         `SELECT reverse_shares.* FROM reverse_shares
          JOIN users ON users.id = reverse_shares.owner_id
          WHERE reverse_shares.token_hash = ? AND users.disabled_at IS NULL`,
       )
-      .get(tokenHash) as ReverseShareRecord | undefined;
+      .get(tokenHash) as ReverseShareRecord | undefined);
   }
 
   findReverseShareForOwner(
     ownerId: string,
     id: string,
   ): ReverseShareRecord | undefined {
-    return this.db
+    return this.accessDeadline(this.db
       .prepare("SELECT * FROM reverse_shares WHERE id = ? AND owner_id = ?")
-      .get(id, ownerId) as ReverseShareRecord | undefined;
+      .get(id, ownerId) as ReverseShareRecord | undefined);
   }
 
   listReverseShares(ownerId: string): ReverseShareRecord[] {
-    return this.db
+    return (this.db
       .prepare(
         "SELECT * FROM reverse_shares WHERE owner_id = ? ORDER BY created_at DESC",
       )
-      .all(ownerId) as unknown as ReverseShareRecord[];
+      .all(ownerId) as unknown as ReverseShareRecord[]).map(row => this.accessDeadline(row));
   }
 
   setReverseShareEnabled(
@@ -2079,7 +2127,7 @@ export class VeyraDatabase {
   }
 
   listGlobalShares(): GlobalShareRecord[] {
-    return this.db
+    return (this.db
       .prepare(
         `SELECT shares.id, shares.owner_id, users.email AS owner_email,
                 shares.status, shares.source, shares.created_at,
@@ -2091,7 +2139,7 @@ export class VeyraDatabase {
          GROUP BY shares.id
          ORDER BY shares.created_at DESC`,
       )
-      .all() as unknown as GlobalShareRecord[];
+      .all() as unknown as GlobalShareRecord[]).map(row => this.accessDeadline(row));
   }
 
   revokeGlobalShare(id: string): boolean {
@@ -2518,16 +2566,64 @@ export class VeyraDatabase {
     }
   }
 
-  setPendingTotp(userId: string, encryptedSecret: string): void {
-    this.db
-      .prepare("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?")
-      .run(encryptedSecret, userId);
+  listPasskeys(owner: string) {
+    return this.db.prepare('SELECT id, created_at FROM passkeys WHERE user_id=? ORDER BY created_at')
+      .all(owner) as unknown as Pick<PasskeyRecord,'id'|'created_at'>[];
   }
 
-  enableTotp(userId: string, codeHashes: string[]): void {
+  savePasskey(key: PasskeyRecord) {
+    return this.db.prepare(`INSERT OR IGNORE INTO passkeys (id,user_id,public_key,counter,created_at)
+      SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM passkeys WHERE user_id=?) < 12`)
+      .run(key.id,key.user_id,key.public_key,key.counter,key.created_at,key.user_id).changes === 1;
+  }
+
+  findPasskey(id: string) {
+    return this.db.prepare('SELECT * FROM passkeys WHERE id=?').get(id) as unknown as PasskeyRecord | undefined;
+  }
+
+  advancePasskey(key: PasskeyRecord, counter: number) {
+    return this.db.prepare('UPDATE passkeys SET counter=? WHERE id=? AND user_id=? AND counter=? AND public_key=?')
+      .run(counter,key.id,key.user_id,key.counter,key.public_key).changes === 1;
+  }
+
+  removePasskey(owner: string, id: string, keepSession: string) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const removed = this.db.prepare('DELETE FROM passkeys WHERE user_id=? AND id=?').run(owner,id).changes === 1;
+      if (removed) this.db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(owner,keepSession);
+      this.db.exec('COMMIT');
+      return removed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  setPendingTotp(userId: string, session: string, encryptedSecret: string): void {
+    this.db.prepare(`INSERT OR REPLACE INTO pending_totp
+      (user_id, session_hash, secret, expires_at) VALUES (?, ?, ?, ?)`)
+      .run(userId, session, encryptedSecret, Date.now() + 10 * 60_000);
+  }
+
+  pendingTotp(userId: string, session: string): string | undefined {
+    const row = this.db.prepare(`SELECT secret FROM pending_totp
+      WHERE user_id = ? AND session_hash = ? AND expires_at > ?`)
+      .get(userId, session, Date.now());
+    return row?.secret as string | undefined;
+  }
+
+  cancelTotp(userId: string, session: string): void {
+    this.db.prepare('DELETE FROM pending_totp WHERE user_id=? AND session_hash=?').run(userId, session);
+  }
+
+  enableTotp(userId: string, session: string, codeHashes: string[]): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.prepare("UPDATE users SET totp_enabled = 1 WHERE id = ?").run(userId);
+      const secret = this.pendingTotp(userId, session);
+      if (!secret) throw Error('Enrollment expired');
+      this.db.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE id = ?").run(secret, userId);
+      this.cancelTotp(userId, session);
+      this.db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(userId, session);
       this.db.prepare("DELETE FROM recovery_codes WHERE user_id = ?").run(userId);
       const insert = this.db.prepare(
         "INSERT INTO recovery_codes (user_id, code_hash, used_at) VALUES (?, ?, NULL)",
@@ -2543,6 +2639,7 @@ export class VeyraDatabase {
   disableTotp(userId: string): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.db.prepare('DELETE FROM sessions WHERE user_id=?').run(userId);
       this.db
         .prepare(
           "UPDATE users SET totp_secret = NULL, totp_enabled = 0 WHERE id = ?",
@@ -2678,6 +2775,7 @@ export class VeyraDatabase {
   }
 
   purgeExpiredSecurityData(now = Date.now()): void {
+    this.db.prepare('DELETE FROM pending_totp WHERE expires_at <= ?').run(now);
     this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
     this.db
       .prepare(
