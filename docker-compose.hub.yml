@@ -3,7 +3,7 @@
 
 services:
   veyra:
-    image: adrianbrisca/veyra:1.3.0
+    image: adrianbrisca/veyra:1.3.1
     container_name: veyra
     restart: unless-stopped
     init: true

@@ -5,6 +5,11 @@ All notable changes to Veyra are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-22
+
+### Security
+- Rebuild the runtime image with patched Alpine packages for CVE-2026-124747. CI refreshes the runtime stage on every build so cached package upgrades cannot hide available security fixes.
+
 ## [1.3.0] - 2026-12-17
 
 ### Upgrade notes
